@@ -277,8 +277,9 @@ export default function Home() {
   const gardenStage = getGardenStage(gardenData.growthPoints);
   const gardenDayInCycle = gardenData.growthPoints === 0 ? 0 : ((gardenData.growthPoints - 1) % 7) + 1;
   const gardenDaysToFlower = gardenData.growthPoints === 0 ? 7 : 7 - gardenDayInCycle;
-  const gardenMilestones = getGardenMilestones(gardenData.totalCompletedDays);
-
+  const gardenMilestones = getGardenMilestones(
+    streakData.totalCompletedDays
+  );
   async function chooseMood(id: string) {
     setMood(id);
 
