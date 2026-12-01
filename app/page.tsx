@@ -1,13 +1,22 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { loadMedicines, loadLogs, saveLogs, dateKey } from '../lib/storage';
+import { dateKey } from '../lib/storage';
+import {
+  fetchCloudMedicines,
+  fetchCloudLogs,
+  fetchCloudMood,
+  fetchCloudStreak,
+  fetchCloudGarden,
+  syncCloudProgress,
+  saveCloudMood,
+  markMedicineTaken,
+  markMedicineNotTaken,
+  subscribeToMedicationLogs,
+} from '../lib/cloud';
 import { Medicine, MedicationLog } from '../lib/types';
 import { quotes } from '../lib/quotes';
 
-function uid() {
-  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-}
 
 function todayLabel() {
   return new Intl.DateTimeFormat('en-IN', {
@@ -28,6 +37,32 @@ function formatTakenTime(iso?: string) {
     hour12: true,
     timeZone: 'Asia/Kolkata',
   }).format(new Date(iso));
+}
+
+function getGardenStage(growthPoints: number) {
+  const stage = growthPoints === 0 ? 0 : ((growthPoints - 1) % 7) + 1;
+  const stages = [
+    { emoji: '🌱', label: 'Seed planted', message: 'A new little beginning.' },
+    { emoji: '🌱', label: 'Sprout', message: 'Your care is helping it grow.' },
+    { emoji: '🌿', label: 'Growing', message: 'Another day of taking care of yourself.' },
+    { emoji: '🪴', label: 'Getting stronger', message: 'Look how much it has grown.' },
+    { emoji: '🌿', label: 'Healthy plant', message: 'Keep going — you are doing beautifully.' },
+    { emoji: '🌼', label: 'Bud forming', message: 'Something beautiful is almost here.' },
+    { emoji: '🌸', label: 'Ready to bloom', message: 'One more completed day brings a new flower.' },
+  ];
+
+  return stages[stage === 0 ? 0 : stage - 1];
+}
+
+function getGardenMilestones(totalDays: number) {
+  return [
+    { days: 7, emoji: '🌸', label: 'First bloom' },
+    { days: 14, emoji: '🌷', label: 'Growing garden' },
+    { days: 21, emoji: '🌺', label: 'Three-week bloom' },
+    { days: 30, emoji: '🌹', label: '30-day special' },
+    { days: 50, emoji: '✨', label: '50-day sparkle' },
+    { days: 100, emoji: '💐', label: '100-day garden' },
+  ].filter(milestone => totalDays >= milestone.days);
 }
 
 const moods = [
@@ -67,28 +102,135 @@ export default function Home() {
   const [quote, setQuote] = useState('');
   const [saved, setSaved] = useState(false);
   const [mood, setMood] = useState<string | null>(null);
+  const [streakData, setStreakData] = useState({ currentStreak: 0, longestStreak: 0, totalCompletedDays: 0 });
+  const [gardenData, setGardenData] = useState({ growthPoints: 0, currentLevel: 1, flowersCount: 0 });
   const [needMeOpen, setNeedMeOpen] = useState(false);
   const [needMeCategory, setNeedMeCategory] = useState<string | null>(null);
   const [needMeMessage, setNeedMeMessage] = useState('');
 
   useEffect(() => {
-    const medicines = loadMedicines();
-    const existingLogs = loadLogs();
+    let mounted = true;
 
-    setMeds(medicines);
-    setLogs(existingLogs);
+    async function loadCloudData() {
+      try {
+        const [medicines, existingLogs] = await Promise.all([
+          fetchCloudMedicines(),
+          fetchCloudLogs(),
+        ]);
 
-    const today = dateKey();
-    const todayLogs = existingLogs.filter(l => l.date === today);
+        if (!mounted) return;
 
-    setSelected(new Set(todayLogs.map(l => l.medicineId)));
-    setCheckedAt(
-      Object.fromEntries(
-        todayLogs.map(l => [l.medicineId, l.takenAt])
-      )
-    );
+        setMeds(medicines);
+        setLogs(existingLogs);
 
-    setMood(localStorage.getItem(`for-her-mood-${today}`));
+        const currentDate = dateKey();
+        const todayLogs = existingLogs.filter(
+          l => l.date === currentDate
+        );
+
+        setSelected(new Set(todayLogs.map(l => l.medicineId)));
+        setCheckedAt(
+          Object.fromEntries(
+            todayLogs.map(l => [l.medicineId, l.takenAt])
+          )
+        );
+
+        const [cloudMood, cloudStreak, cloudGarden] = await Promise.all([
+          fetchCloudMood(currentDate),
+          fetchCloudStreak(),
+          fetchCloudGarden(),
+        ]);
+
+        if (cloudMood) setMood(cloudMood);
+        if (cloudStreak) {
+          setStreakData({
+            currentStreak: cloudStreak.current_streak,
+            longestStreak: cloudStreak.longest_streak,
+            totalCompletedDays: cloudStreak.total_completed_days,
+          });
+        }
+        if (cloudGarden) {
+          setGardenData({
+            growthPoints: cloudGarden.growth_points,
+            currentLevel: cloudGarden.current_level,
+            flowersCount: cloudGarden.flowers_count,
+          });
+        }
+
+      }catch (error: any) {
+        console.error('Failed to load medication data:', {
+          message: error?.message,
+          details: error?.details,
+          hint: error?.hint,
+          code: error?.code,
+        });
+      }
+    }
+
+    loadCloudData();
+
+    const unsubscribe = subscribeToMedicationLogs(payload => {
+      if (!mounted) return;
+
+      const record = payload?.new ?? payload?.old;
+      if (!record) return;
+
+      const currentDate = dateKey();
+      if (record.date !== currentDate) return;
+
+      setLogs(prev => {
+        const withoutMedicine = prev.filter(
+          log =>
+            !(
+              log.date === record.date &&
+              log.medicineId === record.medicine_id
+            )
+        );
+
+        if (payload.eventType === 'DELETE') {
+          return withoutMedicine;
+        }
+
+        const updatedLog: MedicationLog = {
+          id: record.id,
+          medicineId: record.medicine_id,
+          takenAt: record.taken_at,
+          date: record.date,
+        };
+
+        return [...withoutMedicine, updatedLog];
+      });
+
+      if (payload.eventType === 'DELETE') {
+        setSelected(prev => {
+          const next = new Set(prev);
+          next.delete(record.medicine_id);
+          return next;
+        });
+
+        setCheckedAt(prev => {
+          const next = { ...prev };
+          delete next[record.medicine_id];
+          return next;
+        });
+      } else {
+        setSelected(prev => {
+          const next = new Set(prev);
+          next.add(record.medicine_id);
+          return next;
+        });
+
+        setCheckedAt(prev => ({
+          ...prev,
+          [record.medicine_id]: record.taken_at,
+        }));
+      }
+    });
+
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
   }, []);
 
   const today = dateKey();
@@ -130,85 +272,143 @@ export default function Home() {
     return completeDates;
   }, [logs, active]);
 
-  const streak = useMemo(() => {
-    let cursor = new Date(`${today}T12:00:00+05:30`);
-    let count = 0;
+  const streak = streakData.currentStreak;
+  const gardenFlowers = gardenData.flowersCount;
+  const gardenStage = getGardenStage(gardenData.growthPoints);
+  const gardenDayInCycle = gardenData.growthPoints === 0 ? 0 : ((gardenData.growthPoints - 1) % 7) + 1;
+  const gardenDaysToFlower = gardenData.growthPoints === 0 ? 7 : 7 - gardenDayInCycle;
+  const gardenMilestones = getGardenMilestones(gardenData.totalCompletedDays);
 
-    while (true) {
-      const key = new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Asia/Kolkata',
-      }).format(cursor);
-
-      if (!completedDays.has(key)) break;
-
-      count += 1;
-      cursor.setDate(cursor.getDate() - 1);
-    }
-
-    return count;
-  }, [completedDays, today]);
-
-  const gardenFlowers = Math.min(completedDays.size, 12);
-
-  function chooseMood(id: string) {
+  async function chooseMood(id: string) {
     setMood(id);
-    localStorage.setItem(`for-her-mood-${today}`, id);
+
+    try {
+      await saveCloudMood(today, id);
+    } catch (error) {
+      console.error('Failed to save mood:', error);
+    }
   }
 
-  function toggleMedicine(id: string) {
+  async function toggleMedicine(id: string) {
     setSaved(false);
     setResult(null);
 
-    setSelected(prev => {
-      const next = new Set(prev);
+    const wasSelected = selected.has(id);
 
-      if (next.has(id)) {
-        next.delete(id);
+    try {
+      if (wasSelected) {
+        await markMedicineNotTaken(id, today);
 
-        setCheckedAt(times => {
-          const nextTimes = { ...times };
-          delete nextTimes[id];
-          return nextTimes;
+        setSelected(prev => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
         });
-      } else {
-        next.add(id);
 
-        setCheckedAt(times => ({
-          ...times,
-          [id]: new Date().toISOString(),
+        setCheckedAt(prev => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+
+        setLogs(prev =>
+          prev.filter(
+            log => !(log.date === today && log.medicineId === id)
+          )
+        );
+      } else {
+        const takenAt = new Date().toISOString();
+        const log = await markMedicineTaken(id, today, takenAt);
+
+        setSelected(prev => {
+          const next = new Set(prev);
+          next.add(id);
+          return next;
+        });
+
+        setCheckedAt(prev => ({
+          ...prev,
+          [id]: takenAt,
         }));
+
+        setLogs(prev => [
+          ...prev.filter(
+            item =>
+              !(item.date === today && item.medicineId === id)
+          ),
+          log,
+        ]);
       }
 
-      return next;
-    });
+      const progress = await syncCloudProgress(active);
+      setStreakData({
+        currentStreak: progress.currentStreak,
+        longestStreak: progress.longestStreak,
+        totalCompletedDays: progress.totalCompletedDays,
+      });
+      setGardenData({
+        growthPoints: progress.growthPoints,
+        currentLevel: progress.currentLevel,
+        flowersCount: progress.flowersCount,
+      });
+    } catch (error) {
+      console.error('Failed to update medication:', error);
+    }
   }
 
-  function saveToday() {
-    const existing = logs.filter(l => l.date !== today);
+  async function saveToday() {
+    try {
+      const currentSelected = new Set(selected);
 
-    const newLogs: MedicationLog[] = active
-      .filter(m => selected.has(m.id))
-      .map(m => ({
-        id: uid(),
-        medicineId: m.id,
-        takenAt: checkedAt[m.id],
-        date: today,
-      }));
+      await Promise.all(
+        active.map(async medicine => {
+          if (currentSelected.has(medicine.id)) {
+            const takenAt =
+              checkedAt[medicine.id] ?? new Date().toISOString();
 
-    const next = [...existing, ...newLogs];
+            await markMedicineTaken(
+              medicine.id,
+              today,
+              takenAt
+            );
+          } else {
+            await markMedicineNotTaken(medicine.id, today);
+          }
+        })
+      );
 
-    setLogs(next);
-    saveLogs(next);
-    setSaved(true);
+      const refreshedLogs = await fetchCloudLogs();
+      setLogs(refreshedLogs);
 
-    if (remaining.length === 0 && active.length > 0) {
-      const randomQuote =
-        quotes[Math.floor(Math.random() * quotes.length)];
+      const progress = await syncCloudProgress(active);
+      setStreakData({
+        currentStreak: progress.currentStreak,
+        longestStreak: progress.longestStreak,
+        totalCompletedDays: progress.totalCompletedDays,
+      });
+      setGardenData({
+        growthPoints: progress.growthPoints,
+        currentLevel: progress.currentLevel,
+        flowersCount: progress.flowersCount,
+      });
 
-      setQuote(randomQuote);
-      setResult('complete');
-    } else {
-      setResult('partial');
+      setSaved(true);
+
+      const completed = active.length > 0 &&
+        active.every(medicine => currentSelected.has(medicine.id));
+
+      if (completed) {
+        const randomQuote =
+          quotes[Math.floor(Math.random() * quotes.length)];
+
+        setQuote(randomQuote);
+        setResult('complete');
+      } else {
+        setResult('partial');
+      }
+    } catch (error) {
+      console.error('Failed to save medication:', error);
+      setSaved(false);
     }
   }
 
@@ -342,7 +542,7 @@ export default function Home() {
             </p>
 
             <p className="mt-2 text-xs leading-5 text-gray-500">
-              Every complete day grows a little more love.
+              {gardenData.totalCompletedDays ?? gardenData.growthPoints} complete days · Level {gardenData.currentLevel}
             </p>
           </div>
         </section>
@@ -350,42 +550,83 @@ export default function Home() {
         {/* CARE GARDEN */}
 
         <section className="card mt-5 rounded-3xl p-5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-start justify-between gap-3">
             <div>
-              <p className="text-sm font-bold">
-                🌱 Your care garden
-              </p>
-
+              <p className="text-sm font-bold">🌱 Your care garden</p>
               <p className="mt-1 text-xs text-gray-500">
-                Every fully completed day grows a flower.
+                Every completed day makes the garden grow. Every 7 days, a new flower blooms.
               </p>
             </div>
 
-            <span className="text-xs font-bold text-rose-400">
-              {gardenFlowers}/12
+            <span className="whitespace-nowrap text-xs font-bold text-rose-400">
+              {gardenFlowers} flower{gardenFlowers === 1 ? '' : 's'}
             </span>
           </div>
 
-          <div className="garden mt-5 rounded-2xl bg-gradient-to-b from-pink-50 to-rose-100/70 px-3 py-4">
-            <div className="flex min-h-20 flex-wrap items-end justify-center gap-x-3 gap-y-1">
-              {Array.from({ length: 12 }).map((_, index) => (
-                <span
-                  key={index}
-                  className={`garden-flower ${
-                    index < gardenFlowers ? 'grown' : 'empty'
-                  }`}
-                  title={
-                    index < gardenFlowers
-                      ? 'A day you completed all your medicines'
-                      : 'Complete a full day to grow this flower'
-                  }
-                >
-                  {index < gardenFlowers
-                    ? ['🌷', '🌸', '🌼', '🌹'][index % 4]
-                    : '·'}
-                </span>
-              ))}
+          <div className="garden mt-5 rounded-2xl bg-gradient-to-b from-pink-50 to-rose-100/70 px-4 py-5">
+            <div className="text-center">
+              <div className="garden-stage-emoji text-6xl" title={gardenStage.message}>
+                {gardenStage.emoji}
+              </div>
+              <p className="mt-2 text-sm font-black text-gray-800">
+                {gardenStage.label}
+              </p>
+              <p className="mt-1 text-xs text-gray-500">
+                {gardenStage.message}
+              </p>
             </div>
+
+            <div className="mt-5">
+              <div className="mb-2 flex items-center justify-between text-[11px] font-bold text-gray-500">
+                <span>Daily garden growth</span>
+                <span>{gardenData.growthPoints === 0 ? '0/7' : `${gardenDayInCycle}/7`}</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-white/80">
+                <div
+                  className="h-full rounded-full bg-rose-300 transition-all duration-700"
+                  style={{ width: `${gardenData.growthPoints === 0 ? 0 : (gardenDayInCycle / 7) * 100}%` }}
+                />
+              </div>
+              <p className="mt-2 text-center text-[11px] font-semibold text-rose-400">
+                {gardenData.growthPoints === 0
+                  ? 'Complete today to plant the first seed 🌱'
+                  : gardenDaysToFlower === 0
+                    ? 'A flower has bloomed! 🌸'
+                    : `${gardenDaysToFlower} more completed day${gardenDaysToFlower === 1 ? '' : 's'} to the next flower 🌸`}
+              </p>
+            </div>
+
+            {gardenFlowers > 0 && (
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                {Array.from({ length: gardenFlowers }).map((_, index) => (
+                  <span
+                    key={index}
+                    className="garden-flower grown"
+                    title={`Flower ${index + 1} — earned after ${((index + 1) * 7)} completed days`}
+                  >
+                    {['🌷', '🌸', '🌼', '🌹'][index % 4]}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {gardenMilestones.length > 0 && (
+              <div className="mt-5 border-t border-rose-100 pt-4">
+                <p className="text-center text-[11px] font-black uppercase tracking-wider text-rose-400">
+                  Garden milestones
+                </p>
+                <div className="mt-3 flex flex-wrap justify-center gap-2">
+                  {gardenMilestones.map(milestone => (
+                    <span
+                      key={milestone.days}
+                      className="rounded-full bg-white/80 px-3 py-1.5 text-[11px] font-bold text-gray-600"
+                    >
+                      {milestone.emoji} {milestone.label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
