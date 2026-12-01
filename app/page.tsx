@@ -543,7 +543,7 @@ export default function Home() {
             </p>
 
             <p className="mt-2 text-xs leading-5 text-gray-500">
-              {gardenData.totalCompletedDays ?? gardenData.growthPoints} complete days · Level {gardenData.currentLevel}
+             {streakData.totalCompletedDays} complete days · Level {gardenData.currentLevel}
             </p>
           </div>
         </section>
